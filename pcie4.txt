@@ -1,0 +1,119 @@
+// Merged single-bit AD bus control module: Integrates write (driving), read (sampling), turnaround (tri-state switch), and idle/not-using (persistent Hi-Z).
+// Essence of PCI AD bus concepts for one bit:
+// - Write: Drive during master writes in address/data (no aborts), or on grant; load on phases/transfers.
+// - Read: Sample continuously post-init; detect transfer and store sampled value (e.g., to internal reg/FIFO equivalent).
+// - Turnaround: Force Hi-Z (en_out=0) in sm_turn_arround state for one clock during ownership switch.
+// - Idle/Not Using: Hi-Z (en_out=0) in sm_idle or post-termination; bus floats with pull-ups assumed externally.
+// - Assumes active-low PCI signals; master-only for simplicity (add target for full).
+// - Added: do_read input for read detection; init_complete_in for post-init sampling; sampled_out for read data (latched on transfer).
+// - For read storage: Simple reg (sampled_out_reg) updated on valid read transfer (like FIFO in full design).
+// - Connect to bidirectional pad: pci_ad_pad = en_out ? dat_out : 1'bz; sampling via pci_ad_in when !en_out.
+
+module single_ad_bit_control (
+    // Clock and reset
+    input wire clk_in,          // PCI clock
+    input wire reset_in,        // Async active-high reset
+
+    // Data input for this bit (from master logic, e.g., address or write data)
+    input wire dat_in,          // Bit to drive on AD during writes
+
+    // Raw bus input for sampling (read)
+    input wire pci_ad_in,       // Raw AD bit pin (for sampling when not driving)
+
+    // Master state machine and control signals (essence of transaction states)
+    input wire do_write,        // 1 = Performing a write transaction
+    input wire do_read,         // 1 = Performing a read transaction (added for merge)
+    input wire sm_address,      // SM in address phase
+    input wire sm_data_phases,  // SM in data phases
+    input wire mabort1,        // Master abort flag 1 (e.g., timeout)
+    input wire mabort2,        // Master abort flag 2 (e.g., error)
+    input wire sm_idle,         // SM idle (waiting for grant, not using bus)
+    input wire sm_turn_arround, // SM in turnaround (bus switch, Hi-Z)
+
+    // Internal load controls (unconditional or burst/transfer-based)
+    input wire load_in,         // Unconditional load (e.g., address/start)
+    input wire load_on_transfer_in, // Load on data transfer (bursts)
+
+    // Init control (for enabling sampling post-config)
+    input wire init_complete_in, // 1 = Initialization complete (enable sampling)
+
+    // Critical PCI bus inputs (active-low for # signals)
+    input wire pci_gnt_in,      // GNT# (low = granted bus)
+    input wire pci_frame_in,    // FRAME# (low = transaction ongoing)
+    input wire pci_irdy_in,     // IRDY# (low = master ready)
+    input wire pci_trdy_in,     // TRDY# (low = target ready)
+    input wire pci_stop_in,     // STOP# (low = terminate)
+    input wire pci_devsel_in,   // DEVSEL# (low = target claimed, added for read detection)
+
+    // Outputs to PCI pad for this bit
+    output wire dat_out,        // Registered data to drive (writes)
+    output wire en_out,         // Registered tri-state enable (1=drive, 0=Hi-Z)
+
+    // Added for read: Sampled data output (latched on valid transfer, like FIFO)
+    output wire sampled_out     // Sampled/read bit (stable post-transfer)
+);
+  
+  
+  
+
+// Step 1: Master-specific AD enable logic (from pci_mas_ad_en_crit essence)
+// - Enable for writes/reads in valid phases (no aborts) or on grant/turnaround when granted.
+// - For reads: Enable briefly for address, then 0 for data (sampling).
+// - Turnaround/Idle: Force 0 for Hi-Z.
+  
+wire ad_en_slow = (do_write || do_read) && (sm_address || (sm_data_phases && !(mabort1 || mabort2)));
+wire ad_en_on_grant = (sm_idle && pci_frame_in && pci_irdy_in) || sm_turn_arround;
+wire mas_ad_en = ad_en_slow || (ad_en_on_grant && ~pci_gnt_in);  // !pci_gnt_in = granted
+
+// Step 2: General AD enable refinement (from pci_io_mux_ad_en_crit essence)
+// - Hold if ongoing or last phase no transfer/term; release otherwise.
+// - Override to 0 in turnaround/idle/not-using for Hi-Z.
+wire ad_en_next = (mas_ad_en && (~pci_frame_in || (pci_trdy_in && pci_stop_in))) &&
+                  !(sm_turn_arround || sm_idle);  // Force Hi-Z in turnaround/idle
+
+// Step 3: Data load logic (from pci_io_mux_ad_load_crit essence, for writes)
+// - Load unconditionally or on transfer (IRDY# and TRDY# both asserted).
+wire load_next = load_in || (load_on_transfer_in && ~pci_irdy_in && ~pci_trdy_in);
+
+// Step 4: Output register (from pci_out_reg essence)
+// - Data FF: Load only if load_next (writes); hold otherwise.
+// - Enable FF: Always update; tri-state control (Hi-Z when 0).
+reg dat_out_reg;
+always @(posedge clk_in or posedge reset_in) begin
+    if (reset_in) begin
+        dat_out_reg <= 1'b0;  // Stable low at reset
+    end else if (load_next) begin
+        dat_out_reg <= dat_in;  // Latch new value for write
+    end
+    // Else hold for stability during writes/waits
+end
+assign dat_out = dat_out_reg;
+
+reg en_out_reg;
+always @(posedge clk_in or posedge reset_in) begin
+    if (reset_in) begin
+        en_out_reg <= 1'b0;  // Hi-Z at reset
+    end else begin
+        en_out_reg <= ad_en_next;  // Always update for precise control (Hi-Z in turnaround/idle)
+    end
+end
+assign en_out = en_out_reg;
+
+// Step 5: Merged Read Logic (from pci_in_reg and pci_master32_sm essence)
+// - Continuous sampling post-init (latch pci_ad_in every clock if init_complete_in=1).
+// - Detect read transfer: do_read && ~pci_devsel_in && ~pci_irdy_in && ~pci_trdy_in (valid data phase).
+// - Store on transfer: Latch sampled value to output reg (like FIFO wen/data).
+reg sampled_reg;  // Internal storage for sampled/read bit
+always @(posedge clk_in or posedge reset_in) begin
+    if (reset_in) begin
+        sampled_reg <= 1'b0;  // Reset to 0
+    end else if (init_complete_in) begin
+        if (do_read && ~pci_devsel_in && ~pci_irdy_in && ~pci_trdy_in) begin
+            sampled_reg <= pci_ad_in;  // Sample and store on valid read transfer
+        end
+        // Else: Hold or continuous sample, but only store on transfer
+    end
+end
+assign sampled_out = sampled_reg;  // Output the stored read value
+
+endmodule

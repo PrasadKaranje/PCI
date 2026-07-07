@@ -1,0 +1,243 @@
+`timescale 1ns/1ps
+
+// -----------------------------------------------------------------------------
+// Minimal PCI bus demo: how FRAME#, AD[31:0], and C/BE#[3:0] are generated
+//
+// PCI timing recap (classic PCI):
+// - Address phase (1 clock): FRAME# = 0 (asserted), IRDY# = 1 (not ready yet)
+//       * AD     carries ADDRESS
+//       * C/BE#  carries COMMAND (active-low encoding)
+// - Data phase(s) (>=1 clocks):
+//       * IRDY#  = 0 when initiator is ready with valid AD
+//       * TRDY#  = 0 when target is ready to accept/provide data
+//       * AD     carries DATA
+//       * C/BE#  carries BYTE ENABLES (active-low; 0 means enabled)
+// - Active-low signals use suffix _n (low = asserted, high = deasserted).
+// - AD bus is multiplexed: same wires carry address (first beat) and data (later beats).
+// - The master releases AD (Z) when it’s done driving.
+// -----------------------------------------------------------------------------
+module pci_min_tb;
+
+  // -----------------------------
+  // "Bus" signals (subset)
+  // -----------------------------
+  reg         clk;        // 100 MHz simulation clock
+  reg         rst_n;      // Active-low reset
+
+  wire [31:0] ad;         // Multiplexed Address/Data bus
+  wire [3:0]  cbe_n;      // Command/Byte Enable (active low)
+  wire        frame_n;    // FRAME# (active low): asserts low to start/continue a transaction
+  wire        irdy_n;     // Initiator Ready (active low)
+  wire        trdy_n;     // Target   Ready (active low)
+  wire        devsel_n;   // Target selected (active low)
+
+  // ---------------------------------------------------------------------------
+  // Simple MASTER model
+  // - Drives FRAME#, AD, C/BE# to illustrate how a PCI initiator behaves.
+  // - Tri-states AD when it should not be driving (m_ad_oe = 0).
+  // ---------------------------------------------------------------------------
+  reg         m_frame_n, m_irdy_n;
+  reg  [31:0] m_ad_drv;   // Master’s internal AD drive value
+  reg         m_ad_oe;    // 1: master drives AD; 0: high-Z
+  reg  [3:0]  m_cbe_n;    // Command during address phase; Byte-Enables during data phase
+
+  // Connect master model to the bus
+  assign frame_n = m_frame_n;
+  assign irdy_n  = m_irdy_n;
+  assign cbe_n   = m_cbe_n;
+  assign ad      = m_ad_oe ? m_ad_drv : 32'hZZZZ_ZZZZ;  // Tri-state when not driving
+
+  // ---------------------------------------------------------------------------
+  // Tiny TARGET stub
+  // - Claims DEVSEL# and provides TRDY# after decode with 1-cycle latency.
+  // - Does NOT drive AD in this demo (write-only example).
+  // ---------------------------------------------------------------------------
+  reg t_devsel_n, t_trdy_n;
+
+  assign devsel_n = t_devsel_n;
+  assign trdy_n   = t_trdy_n;
+
+  // Target state machine: detect address, then be ready one cycle later
+  typedef enum logic [1:0] {
+    T_IDLE,     // Waiting for a new transaction
+    T_SELECT,   // Decoding/claiming (one-cycle delay)
+    T_DATA      // Accepting data
+  } tstate_t;
+
+  tstate_t tstate;
+
+  // ---------------------------------------------------------------------------
+  // Clock / reset generation
+  // ---------------------------------------------------------------------------
+  initial begin
+    clk = 1'b0;
+    forever #5 clk = ~clk;        // 100 MHz => 10 ns period => toggle every 5 ns
+  end
+
+  initial begin
+    rst_n = 1'b0;
+    #30 rst_n = 1'b1;             // Release reset after 30 ns
+  end
+
+  // ---------------------------------------------------------------------------
+  // Master tasks: how we "generate" each phase on the PCI bus
+  // ---------------------------------------------------------------------------
+
+  // Address Phase (1 beat):
+  // - Drive ADDRESS on AD
+  // - Drive COMMAND on C/BE# (active-low code)
+  // - Assert FRAME# low to start the transaction
+  // - Keep IRDY# high (not ready for data yet)
+  task drive_address_phase(input [31:0] addr, input [3:0] command_n);
+    begin
+      @(posedge clk);
+      m_ad_oe   <= 1'b1;           // Take ownership of the AD bus
+      m_ad_drv  <= addr;           // AD = address
+      m_cbe_n   <= command_n;      // C/BE# = command (active-low)
+      m_frame_n <= 1'b0;           // Start transaction (assert FRAME#)
+      m_irdy_n  <= 1'b1;           // Not ready for data yet
+      $display("[%0t] ADDR PHASE: FRAME#=0, AD=0x%08h, C/BE#(cmd)=%b",
+               $time, addr, command_n);
+    end
+  endtask
+
+  // One Data Phase:
+  // - Drive DATA on AD
+  // - Drive BYTE ENABLES on C/BE# (active-low; 4'b0000 => all bytes enabled)
+  // - Assert IRDY# low (initiator ready)
+  // - If 'last' is true, deassert FRAME# high to indicate final data beat
+  task drive_data_phase(input [31:0] data, input [3:0] be_n, input bit last);
+    begin
+      @(posedge clk);
+      m_ad_drv  <= data;           // AD = data
+      m_cbe_n   <= be_n;           // C/BE# = byte enables
+      m_irdy_n  <= 1'b0;           // Initiator ready
+
+      if (last) m_frame_n <= 1'b1; // Mark last data phase (FRAME# high)
+
+      $display("[%0t] DATA PHASE:  IRDY#=0, AD=0x%08h, C/BE#(BE)=%b, FRAME#=%0d (last=%0d)",
+               $time, data, be_n, m_frame_n, last);
+    end
+  endtask
+
+  // End Cycle:
+  // - Release AD to Z
+  // - Deassert IRDY# (not ready)
+  // - Leave C/BE# idle (all ones)
+  task end_cycle;
+    begin
+      @(posedge clk);
+      m_ad_oe   <= 1'b0;           // Release AD (hi-Z)
+      m_irdy_n  <= 1'b1;           // Not ready
+      m_cbe_n   <= 4'b1111;        // Idle on C/BE#
+      $display("[%0t] END CYCLE: FRAME#=%0d, IRDY#=%0d (bus idle next beat)",
+               $time, m_frame_n, m_irdy_n);
+    end
+  endtask
+
+  // ---------------------------------------------------------------------------
+  // Simple scenario: One Memory Write (1 DWORD)
+  //
+  // PCI command encodings on C/BE# during address phase (active-low):
+  //   Memory Write = 4'b0111  (i.e., signal bits that are '0' are asserted)
+  //
+  // Byte enables during data (active-low):
+  //   4'b0000 => all 4 byte lanes enabled
+  // ---------------------------------------------------------------------------
+  localparam [3:0] CMD_MEM_WRITE_N = 4'b0111; // Active-low encoding for "Memory Write"
+  localparam [3:0] BE_ALL_N        = 4'b0000; // All bytes enabled (active-low)
+
+  // ---------------------------------------------------------------------------
+  // Test sequence
+  // ---------------------------------------------------------------------------
+  initial begin
+    // Master defaults (PCI idle = deasserted: active-low signals high)
+    m_frame_n = 1'b1;
+    m_irdy_n  = 1'b1;
+    m_cbe_n   = 4'b1111;
+    m_ad_oe   = 1'b0;
+    m_ad_drv  = '0;
+
+    // Target defaults
+    tstate     = T_IDLE;
+    t_devsel_n = 1'b1;
+    t_trdy_n   = 1'b1;
+
+    // Wait for reset deassertion and a clock edge
+    @(posedge rst_n);
+    @(posedge clk);
+
+    // ---------------- Address phase ----------------
+    // Write to address 0xD000_1000 with "Memory Write" command
+    drive_address_phase(32'hD000_1000, CMD_MEM_WRITE_N);
+
+    // In this demo, target "decodes" the address on the next cycle and asserts DEVSEL#
+    @(posedge clk);                 // Address decode time
+    t_devsel_n = 1'b0;              // Target selected (DEVSEL# asserted)
+
+    // ---------------- Data phase -------------------
+    // Write one DWORD: 0xDEAD_BEEF, all bytes enabled, and mark as last beat
+    drive_data_phase(32'hDEAD_BEEF, BE_ALL_N, /*last=*/1'b1);
+
+    // ---------------- Wrap up ----------------------
+    end_cycle();
+
+    // A few idle cycles then finish simulation
+    repeat (4) @(posedge clk);
+    $finish;
+  end
+
+  // ---------------------------------------------------------------------------
+  // Target stub behavior:
+  // - Detects address phase: FRAME# low while IRDY# high
+  // - One cycle later: asserts DEVSEL# and TRDY#
+  // - Accepts data when both IRDY# and TRDY# are low
+  // - When last data is accepted (FRAME# high + IRDY#=0 + TRDY#=0), returns to idle
+  // ---------------------------------------------------------------------------
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      tstate     <= T_IDLE;
+      t_devsel_n <= 1'b1;
+      t_trdy_n   <= 1'b1;
+    end else begin
+      case (tstate)
+        T_IDLE: begin
+          // Address phase detection: typically FRAME#=0 and IRDY#=1 on the first beat
+          if (frame_n == 1'b0 && irdy_n == 1'b1) begin
+            tstate <= T_SELECT;
+            $display("[%0t] TARGET: saw address phase on AD=0x%08h, cmd(C/BE#)=%b",
+                     $time, ad, cbe_n);
+          end
+        end
+
+        T_SELECT: begin
+          // After one cycle, claim the transaction and be ready for data
+          t_devsel_n <= 1'b0;      // DEVSEL# asserted
+          t_trdy_n   <= 1'b0;      // TRDY#  asserted (ready)
+          tstate     <= T_DATA;
+          $display("[%0t] TARGET: DEVSEL#=0, TRDY#=0 (ready for data)", $time);
+        end
+
+        T_DATA: begin
+          // Accept data when both sides are ready (IRDY#=0 and TRDY#=0).
+          // If FRAME# is high on this same beat, it is the last data and we end.
+          if (m_frame_n == 1'b1 && irdy_n == 1'b0 && trdy_n == 1'b0) begin
+            $display("[%0t] TARGET: accepted data AD=0x%08h, BE=%b", $time, ad, cbe_n);
+            t_trdy_n   <= 1'b1;    // Deassert ready after acceptance
+            t_devsel_n <= 1'b1;    // Release DEVSEL#
+            tstate     <= T_IDLE;  // Back to idle
+          end
+        end
+      endcase
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // Waveform dump (for GTKWave or similar)
+  // ---------------------------------------------------------------------------
+  initial begin
+    $dumpfile("dump.vcd");
+    $dumpvars;
+  end
+
+endmodule

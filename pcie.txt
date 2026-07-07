@@ -1,0 +1,145 @@
+`timescale 1ns / 1ps
+
+// -----------------------------------------------------------------------------
+// Simplified PCI Configuration Space Module (Type 0 Header)
+// - Stripped-down Type 0 PCI config header with 2 BARs
+// - Removes: host/guest conditionals, multiple images, errors/IRQs/hot-swap/SPOCI
+// - Single clock domain (clk)
+// - Supports read/write to essential registers
+// -----------------------------------------------------------------------------
+module pci_config_space_nano (
+    // Config access ports
+    input        [11:0] conf_address,       // Address in config space
+    input        [31:0] conf_data_in,       // Data to write
+    output reg   [31:0] conf_data_out,      // Data read out
+    input               we,                 // Write enable
+    input        [3:0]  byte_en,            // Byte enables for writes
+    input               clk,                // Clock (simplified to one clock)
+    input               reset,              // Reset
+
+    // Outputs from command register
+    output reg          serr_enable,
+    output reg          perr_response,
+    output reg          pci_master_enable,
+    output reg          memory_space_enable,
+    output reg          io_space_enable,
+
+    // Outputs from cache line and latency
+    output reg   [7:0]  cache_line_size,
+    output reg   [7:0]  latency_timer,
+
+    // BAR outputs (simplified to 2 BARs)
+    output       [31:4] bar0,               // Base Address Register 0 (mem, 16B aligned)
+    output       [31:4] bar1                // Base Address Register 1 (mem, 16B aligned)
+);
+
+    // -------------------------------------------------------------------------
+    // Register definitions for Type 0 header
+    // -------------------------------------------------------------------------
+    reg [15:0]  vendor_id           = 16'h8086;     // Read-only, example value
+    reg [15:0]  device_id           = 16'h08B1;     // Read-only
+    reg [15:0]  command_reg         = 16'h0000;     // Command (lower 16 of dword)
+    reg [15:0]  status_reg          = 16'h0000;     // Status  (upper 16 of dword)
+    reg [7:0]   revision_id         = 8'h73;        // Read-only
+    reg [23:0]  class_code          = 24'h028000;   // Read-only
+    reg [7:0]   cache_line_size_reg = 8'h00;
+    reg [7:0]   latency_timer_reg   = 8'h00;
+    reg [7:0]   header_type         = 8'h00;        // Type 0
+    reg [7:0]   bist                = 8'h00;        // Not implemented
+    reg [31:0]  bar0_reg            = 32'h00000000; // BAR0 (writable upper bits)
+    reg [31:0]  bar1_reg            = 32'h00000000; // BAR1
+    reg [31:0]  subsystem_id        = 32'h00000000; // Subsystem Vendor/ID
+    reg [7:0]   interrupt_line      = 8'h00;
+    reg [7:0]   interrupt_pin       = 8'h01;        // INTA#
+    reg [7:0]   min_gnt             = 8'h00;
+    reg [7:0]   max_lat             = 8'h00;
+
+    // -------------------------------------------------------------------------
+    // Assign outputs
+    // -------------------------------------------------------------------------
+    assign bar0 = bar0_reg[31:4];
+    assign bar1 = bar1_reg[31:4];
+
+    // -------------------------------------------------------------------------
+    // Write logic
+    // -------------------------------------------------------------------------
+    always @(posedge clk or posedge reset) begin
+        if (reset) begin
+            command_reg         <= 16'h0000;
+            status_reg          <= 16'h0000;    // Simplified, no dynamic status
+            cache_line_size_reg <= 8'h00;
+            latency_timer_reg   <= 8'h00;
+            bar0_reg            <= 32'h00000000;
+            bar1_reg            <= 32'h00000000;
+            interrupt_line      <= 8'h00;
+        end else if (we) begin
+            // Address decoded by dword (byte lanes controlled by byte_en)
+            case (conf_address[7:2])
+                6'h01: begin // 0x04: Command / Status
+                    if (byte_en[0]) command_reg[7:0]   <= conf_data_in[7:0];
+                    if (byte_en[1]) command_reg[15:8]  <= conf_data_in[15:8];
+                    // Status is read-only, ignore writes to upper 16
+                end
+
+                6'h03: begin // 0x0C: Cache Line / Latency / Header / BIST
+                    if (byte_en[0]) cache_line_size_reg <= conf_data_in[7:0];
+                    if (byte_en[1]) latency_timer_reg   <= conf_data_in[15:8];
+                    // header_type, bist are RO here
+                end
+
+                6'h04: begin // 0x10: BAR0 (memory, non-prefetchable)
+                    if (byte_en[3]) bar0_reg[31:24] <= conf_data_in[31:24];
+                    if (byte_en[2]) bar0_reg[23:16] <= conf_data_in[23:16];
+                    if (byte_en[1]) bar0_reg[15:8]  <= conf_data_in[15:8];
+                    if (byte_en[0]) bar0_reg[7:4]   <= conf_data_in[7:4]; // lower 4 are RO as zeros on readback
+                end
+
+                6'h05: begin // 0x14: BAR1 (memory, non-prefetchable)
+                    if (byte_en[3]) bar1_reg[31:24] <= conf_data_in[31:24];
+                    if (byte_en[2]) bar1_reg[23:16] <= conf_data_in[23:16];
+                    if (byte_en[1]) bar1_reg[15:8]  <= conf_data_in[15:8];
+                    if (byte_en[0]) bar1_reg[7:4]   <= conf_data_in[7:4];
+                end
+
+                6'h0F: begin // 0x3C: Interrupt Line/Pin, Min_Gnt, Max_Lat
+                    if (byte_en[0]) interrupt_line <= conf_data_in[7:0];
+                    // interrupt_pin, min_gnt, max_lat are RO here
+                end
+
+                default: ; // Ignore other addresses
+            endcase
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // Read logic
+    // -------------------------------------------------------------------------
+    always @(*) begin
+        case (conf_address[7:2])
+            6'h00: conf_data_out = {device_id , vendor_id};                                // 0x00: Device/Vendor ID
+            6'h01: conf_data_out = {status_reg, command_reg};                              // 0x04: Status / Command
+            6'h02: conf_data_out = {class_code, revision_id};                              // 0x08: Class / Revision
+            6'h03: conf_data_out = {bist, header_type, latency_timer_reg, cache_line_size_reg}; // 0x0C
+            6'h04: conf_data_out = bar0_reg;                                 // 0x10: BAR0 (mem)
+            6'h05: conf_data_out = bar1_reg;                                 // 0x14: BAR1 (mem)
+            6'h0B: conf_data_out = subsystem_id;                                           // 0x2C: Subsystem ID/Vendor
+            6'h0F: conf_data_out = {max_lat, min_gnt, interrupt_pin, interrupt_line};      // 0x3C
+            default: conf_data_out = 32'h00000000;                                         // Reserved/unsupported
+        endcase
+    end
+
+    // -------------------------------------------------------------------------
+    // Command register decoded outputs
+    // -------------------------------------------------------------------------
+    always @(*) begin
+        serr_enable         = command_reg[8];
+        perr_response       = command_reg[6];
+        pci_master_enable   = command_reg[2];
+        memory_space_enable = command_reg[1];
+        io_space_enable     = command_reg[0];
+
+        cache_line_size     = cache_line_size_reg;
+        latency_timer       = latency_timer_reg;
+    end
+
+endmodule
